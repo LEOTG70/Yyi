@@ -23,7 +23,6 @@ from utils import INDEX_MESSAGE_LINK, get_size, is_subscribed, get_poster, searc
 from database.users_chats_db import db
 from info import HYPER_MODE
 from database.ia_filterdb import Media, get_file_details, get_search_results
-from database.global_filters import get_global_filters
 from database.filters_mdb import (
     del_all,
     find_filter,
@@ -134,7 +133,6 @@ async def search_in_pm(client, message):
             "Join the required channels, then send the title again.",
             reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
         )
-    await apply_global_filter(client, message, require_fixed=RANDOM_FSUB)
     await auto_filter(client, message)
 
 
@@ -150,7 +148,6 @@ async def give_filter(client, message):
         return
 
     await manual_filters(client, message)
-    await apply_global_filter(client, message)
     await auto_filter(client, message)
     # A spelling suggestion needs the original message as its reply target.
     if DELETE_USER_SEARCH_MESSAGE and (message.chat.id, message.id) in SPELL_CHECK:
@@ -262,8 +259,6 @@ async def advantage_spoll_choker(bot, query):
     await query.answer(script.CHK_MOV_ALRT)#script change
     if query.message.chat.type != enums.ChatType.PRIVATE:
         await manual_filters(bot, query.message, text=movie)
-    await apply_global_filter(bot, query.message, text=movie,
-                              require_fixed=RANDOM_FSUB and query.message.chat.type == enums.ChatType.PRIVATE)
     files, offset, total_results, search_time = await get_search_results(
         movie, offset=0, filter=True, fast=True, return_time=True
     )
@@ -462,14 +457,6 @@ async def cb_handler(client: Client, query: CallbackQuery):
                 "Your connected group details ;\n\n",
                 reply_markup=InlineKeyboardMarkup(buttons)
             )
-    elif query.data.startswith('galert:'):
-        _, index, key = query.data.split(':', 2)
-        if index.isdecimal():
-            rules, _ = await get_global_filters()
-            rule = rules.get(key)
-            if rule and 0 <= int(index) < len(rule[3]):
-                return await query.answer(rule[3][int(index)], show_alert=True)
-        return await query.answer('This alert is no longer available.', show_alert=True)
     elif "alertmessage" in query.data:
         grp_id = query.message.chat.id
         i = query.data.split(":")[1]
@@ -1090,42 +1077,6 @@ async def advantage_spell_chok(client, msg):
         reply_to_message_id=msg.id
     )
     _run_in_background(_expire_spell_check(spell_check_del, key, movielist))
-
-
-
-async def apply_global_filter(client, message, *, text=None, require_fixed=False):
-    try:
-        rules, patterns = await get_global_filters()
-    except Exception:
-        logger.exception('Could not load global filters; continuing to catalog search')
-        return False
-    name = text if text is not None else message.text
-    key = next((key for pattern, key in patterns if pattern.search(name or '')), None)
-    if key is None:
-        return False
-
-    if require_fixed and not await is_subscribed(message.chat.id, client):
-        # PM global replies can contain media. Do not let public catalog
-        # browsing bypass the fixed check for these replies.
-        return False
-    reply, rows, file_id, _ = rules[key]
-    reply = reply.replace("\\n", "\n").replace("\\t", "\t")
-    options = {
-        'parse_mode': enums.ParseMode.HTML,
-        'reply_markup': InlineKeyboardMarkup([[InlineKeyboardButton(**b) for b in row] for row in rows]) if rows else None,
-        'reply_to_message_id': message.reply_to_message.id if message.reply_to_message else message.id,
-    }
-    try:
-        if file_id:
-            settings = await _search_settings(message.chat)
-            await client.send_cached_media(message.chat.id, file_id, caption=reply,
-                                           protect_content=settings['file_secure'], **options)
-        else:
-            await client.send_message(message.chat.id, reply, disable_web_page_preview=True, **options)
-    except Exception:
-        logger.exception('Could not send global filter reply; continuing to catalog search')
-        return False
-    return True
 
 
 async def manual_filters(client, message, text=False):

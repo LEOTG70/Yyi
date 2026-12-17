@@ -97,7 +97,6 @@ class BotStartupTest(unittest.TestCase):
                      patch.object(pm_filter.temp, 'U_NAME', 'example_bot'), \\
                      patch.dict(pm_filter._PM_SEARCH_SETTINGS, settings, clear=False), \\
                      patch.object(pm_filter, 'get_settings', AsyncMock()) as group_settings, \\
-                     patch.object(pm_filter, 'get_global_filters', AsyncMock(return_value=({}, ()))), \\
                      patch.object(pm_filter, '_expire_result', AsyncMock()), \\
                      patch.object(pm_filter, 'is_subscribed', AsyncMock(side_effect=[False, True])), \\
                      patch.object(pm_filter, 'create_invite_links', AsyncMock(return_value={1: 'https://t.me/updates'})), \\
@@ -170,7 +169,6 @@ class BotStartupTest(unittest.TestCase):
                 with patch.object(pm_filter, '_delete_later', delayed_delete), \\
                      patch.object(pm_filter, 'DELETE_USER_SEARCH_MESSAGE', True), \\
                      patch.object(pm_filter, 'manual_filters', AsyncMock()), \\
-                     patch.object(pm_filter, 'apply_global_filter', AsyncMock()), \\
                      patch.object(pm_filter, 'get_settings', AsyncMock(return_value={**settings, 'spell_check': True})), \\
                      patch.object(pm_filter, 'get_search_results', AsyncMock(return_value=([], '', 0, 0.1))), \\
                      patch.object(pm_filter, 'get_poster', AsyncMock(return_value=[{'title': 'Example'}])):
@@ -234,88 +232,46 @@ class BotStartupTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_global_filter_commands_and_combined_search(self):
+    def test_combined_search_and_dedup_confirmation(self):
         script = textwrap.dedent('''
             import asyncio
-            import re
             import time
             from types import SimpleNamespace as NS
             from unittest.mock import AsyncMock, patch
 
             from pyrogram import enums
-            from pyrogram.types.messages_and_media.message import Str
-            from plugins import catalog_duplicates, global_filters, pm_filter
+            from plugins import catalog_duplicates, pm_filter
 
             async def check():
                 chat = NS(id=-100123, type=enums.ChatType.SUPERGROUP)
                 actor = NS(id=34567, username=None)
                 message = NS(id=9, chat=chat, from_user=actor, sender_chat=None, outgoing=False,
-                             reply_to_message=None, reply_text=AsyncMock())
-                message.text = Str('/gfilter "movie night" Hello [Info](buttonalert:More info)').init([])
-                assert await global_filters._MANAGE(None, message)
-                actor.id = 55555  # Even a group admin not in ADMINS is not allowed.
-                assert not await global_filters._MANAGE(None, message)
-                actor.id = 34567
-                message.sender_chat = chat
-                assert not await global_filters._MANAGE(None, message)
-                message.sender_chat = None
-                message.chat = NS(id=actor.id, type=enums.ChatType.PRIVATE)
-                with patch.object(global_filters, 'save_global_filter', AsyncMock()) as save:
-                    await global_filters.add_global_filter(None, message)
-                    key, reply, buttons, file_id, alerts = save.await_args.args
-                    assert key == 'movie night' and reply.strip() == 'Hello'
-                    assert buttons[0][0]['callback_data'] == 'galert:0:movie night'
-                    assert file_id is None and alerts == ['More info']
-                with patch.object(global_filters, 'delete_global_filter', AsyncMock(return_value=True)) as remove:
-                    message.text = Str('/delgfilter "Movie Night"').init([])
-                    await global_filters.remove_global_filter(None, message)
-                    remove.assert_awaited_once_with(key)
-
+                             reply_to_message=None, reply_text=AsyncMock(), text='MOVIE NIGHT please')
                 client = NS(send_message=AsyncMock(), send_cached_media=AsyncMock())
-                message.chat = chat
-                message.text = 'MOVIE NIGHT please'
-                rules = {key: (reply, buttons, None, alerts)}
-                patterns = ((re.compile(re.escape(key), re.I), key),)
-                with patch.object(pm_filter, 'get_global_filters', AsyncMock(return_value=(rules, patterns))) as load, \\
-                     patch.object(pm_filter, 'manual_filters', AsyncMock(return_value=None)) as manual, \\
+                with patch.object(pm_filter, 'manual_filters', AsyncMock(return_value=None)) as manual, \\
                      patch.object(pm_filter, 'auto_filter', AsyncMock()) as catalog, \\
                      patch.object(pm_filter, 'is_subscribed', AsyncMock(return_value=True)):
                     await pm_filter.give_filter(client, message)
-                    load.assert_awaited_once()
-                    client.send_message.assert_awaited_once()
                     catalog.assert_awaited_once_with(client, message)
-                    manual.return_value = False
+                    manual.assert_awaited_once()
                     await pm_filter.give_filter(client, message)
-                    assert client.send_message.await_count == 2
                     assert catalog.await_count == 2
-                    query = NS(data='galert:0:movie night', answer=AsyncMock())
-                    await pm_filter.cb_handler(client, query)
-                    query.answer.assert_awaited_once_with('More info', show_alert=True)
-                    query.data = 'galert:9:movie night'
-                    await pm_filter.cb_handler(client, query)
-                    assert query.answer.await_args.args[0] == 'This alert is no longer available.'
                     message.chat = NS(id=actor.id, type=enums.ChatType.PRIVATE)
-                    rules[key] = ('Media caption', [], 'sample-file-id', [])
                     await pm_filter.search_in_pm(client, message)
-                    assert client.send_cached_media.await_args.args == (actor.id, 'sample-file-id')
-                    assert manual.await_count == 2  # PM needs no group connection.
-                    message.text = 'no filter here'
-                    await pm_filter.search_in_pm(client, message)
-                    assert catalog.await_count == 4
+                    assert catalog.await_count == 3
                     catalog.assert_awaited_with(client, message)
+                    assert manual.await_count == 2  # PM needs no group connection.
 
-                # A spelling suggestion must also deliver both filter replies and catalog results.
+                # A spelling suggestion must also deliver filter replies and catalog results.
                 original = NS(id=20)
                 suggestion = NS(id=21, chat=chat, reply_to_message=original)
                 query = NS(data='spol#34567#0', from_user=actor, message=suggestion, answer=AsyncMock())
                 pm_filter.SPELL_CHECK[(chat.id, original.id)] = ['movie night']
                 with patch.object(pm_filter, 'manual_filters', AsyncMock(return_value=None)) as manual, \\
-                     patch.object(pm_filter, 'apply_global_filter', AsyncMock(return_value=True)) as global_filter, \\
                      patch.object(pm_filter, 'get_search_results', AsyncMock(return_value=(['file'], 0, 1, 0.1))) as search, \\
                      patch.object(pm_filter, 'auto_filter', AsyncMock()) as catalog:
                     await pm_filter.advantage_spoll_choker(client, query)
                     manual.assert_awaited_once_with(client, suggestion, text='movie night')
-                    global_filter.assert_awaited_once()
                     search.assert_awaited_once()
                     catalog.assert_awaited_once_with(client, query, ('movie night', ['file'], 0, 1, 0.1))
 

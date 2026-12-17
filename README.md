@@ -36,7 +36,7 @@
 
 <br>
 
-**Shobana Filter Bot (`ShobanaFilterBot`)** is a free, self-hosted **Telegram auto-filter bot** built with **Python (Pyrogram)** and an optional **Rust catalog search worker**. Add it to your group, index your channel files, and members get instant file search results — with **IMDb metadata**, **spell-check suggestions**, **manual filters**, **global filters**, **force-subscribe**, **inline search**, **auto movie/series update posts**, **broadcasts**, and much more. It runs on **MongoDB (up to 5 media shards)** or **PostgreSQL**, deploys with **Docker** on Koyeb, Railway, Render, Fly.io, Heroku, any VPS, or your own PC, and ships with an **automated test suite**, **CodeQL security scanning**, and a **hybrid Python + Rust architecture** you won't find in older, unmaintained forks.
+**Shobana Filter Bot (`ShobanaFilterBot`)** is a free, self-hosted **Telegram auto-filter bot** built with **Python (Pyrogram)** and an optional **Rust catalog search worker**. Add it to your group, index your channel files, and members get instant file search results — with **IMDb metadata**, **spell-check suggestions**, **manual filters**, **force-subscribe**, **inline search**, **auto movie/series update posts**, **broadcasts**, and much more. It runs on **MongoDB (up to 5 media shards)** or **PostgreSQL**, deploys with **Docker** on Koyeb, Railway, Render, Fly.io, Heroku, any VPS, or your own PC, and ships with an **automated test suite**, **CodeQL security scanning**, and a **hybrid Python + Rust architecture** you won't find in older, unmaintained forks.
 
 > **Actively maintained** · feature-rich · tested · self-hosted · privacy-friendly (your files stay on Telegram; only metadata is stored)
 
@@ -174,7 +174,6 @@ Every feature below is built in — no paid plugins, no extra services. Click an
 ### 🧰 Filters & automation
 
 - ✅ **Manual filters per group** — `/filter` / `/add`, `/filters` / `/viewfilters`, `/del`, `/delall`; replies support text, media, buttons `[label](buttonurl:URL)`, alert buttons `[label](buttonalert:Text)`.
-- ✅ **Global filters** (bot-admin) — `/gfilter`, `/gfilters`, `/delgfilter` work in every chat with **no `/connect` required**. Guide: [Global filters](#global-filters).
 - ✅ **Connection manager** — `/connect`, `/disconnect`, `/connections` link a group to your PM so `/settings`, `/set_template` etc. can be managed privately.
 - ✅ **Group settings panel** — `/settings` toggles Buttons, Bot PM delivery, File Secure, IMDb, Spell Check, Welcome, and per-group custom templates via `/set_template`.
 - ✅ **Auto file delete** — delivered files and user search messages can auto-delete (`FILE_AUTO_DELETE_SECONDS`).
@@ -225,9 +224,6 @@ filter - Create manual filter
 add - Create manual filter (alias)
 filters - List filters
 viewfilters - List filters (alias)
-gfilter - Create or update a global filter (bot admin)
-gfilters - List global filters (bot admin)
-delgfilter - Delete one global filter (bot admin)
 del - Delete filter
 delall - Delete all filters
 imdb - Search movie/series info
@@ -284,7 +280,7 @@ Many popular auto-filter bot repos are **archived, rarely updated forks** of old
 | Automated tests (Python + Rust + Docker) | ✅ 16 test modules + cargo tests | ❌ Rarely any |
 | Security scanning (CodeQL) | ✅ | ❌ Rarely any |
 | Auto Filter + spell check + IMDb | ✅ | ✅ Usually |
-| Manual + global filters with buttons/alerts | ✅ | ⚠️ Manual only |
+| Manual filters with buttons/alerts | ✅ | ⚠️ Manual only |
 | Rotating force-subscribe with quotas | ✅ Unique | ❌ |
 | Duplicate-catalog cleanup + review tooling | ✅ Unique | ❌ |
 | Resumable checkpointed `/mongo` distributor | ✅ Unique | ❌ |
@@ -372,20 +368,6 @@ Detailed documentation for advanced features — **click each panel to expand**:
 Search results and spelling suggestions expire in the background, so their deletion timers do not hold Telegram handler workers for minutes. PostgreSQL manual-filter reads run off the event loop, keeping other requests responsive while the database is slow. The catalog also caches recent searches and shares identical concurrent reads.
 
 These changes reduce avoidable waiting, but cannot exceed a hosting plan's CPU or memory limits. Speed still depends on Telegram, database latency and catalog size; optional IMDb lookups can add network delay. For a small instance, use a nearby database, turn off IMDb/spell check in group settings if unnecessary, and use the [indexed MongoDB search guide](database/README.md) where supported. Benchmark with your own traffic before changing host size or settings.
-
-</details>
-
-### Global filters
-
-<details>
-<summary><b>📖 Click to expand</b> — bot-admin rules that work in every chat, no /connect required</summary>
-
-Only bot admins listed in `ADMINS` can manage global filters, from the bot's private chat or a group. No `/connect` is required. Once saved, anyone who can use the bot in that chat can trigger the rule by typing the matching words.
-
-- `/gfilter help Ask a team member for access.` — create or update a text reply.
-- `/gfilter "movie night" Check our pinned message.` — use quotes for a multi-word trigger.
-- Reply to a text or supported media message with `/gfilter trailer` to save it as the reply. Global filters also support the same `[label](buttonurl:URL)` and `[label](buttonalert:Text)` syntax as manual filters.
-- `/gfilters` lists the triggers. `/delgfilter "movie night"` removes one.
 
 </details>
 
