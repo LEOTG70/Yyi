@@ -4,13 +4,15 @@ import random
 import asyncio
 from Script import script
 from pyrogram import Client, filters, enums
-from pyrogram.errors import ChatAdminRequired, FloodWait
+from pyrogram.errors import ChatAdminRequired, FloodWait, MessageNotModified
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-from database.ia_filterdb import Media, get_file_details, unpack_new_file_id
+from database.ia_filterdb import Media, get_file_details, normalize_file_id
 from database.users_chats_db import db
-from info import CHANNELS, ADMINS, LOG_CHANNEL, PICS, BATCH_FILE_CAPTION, CUSTOM_FILE_CAPTION, PROTECT_CONTENT, FILE_CHANNELS, FILE_CHANNEL_SENDING_MODE, FILE_AUTO_DELETE_SECONDS
-from utils import get_settings, get_size, is_subscribed, save_group_settings, temp, create_invite_links
+from info import CHANNELS, ADMINS, LOG_CHANNEL, PICS, BATCH_FILE_CAPTION, CUSTOM_FILE_CAPTION, PROTECT_CONTENT, FILE_CHANNELS, FILE_CHANNEL_SENDING_MODE, FILE_AUTO_DELETE_SECONDS, RANDOM_FSUB
+from utils import get_settings, get_size, is_subscribed, save_group_settings, temp, create_invite_links, get_chat_join_link
 from database.connections_mdb import active_connection
+from plugins.pm_filter import search_in_pm
+from plugins.random_fsub import file_requirements, retry_file_button
 import re
 import json
 from pyrogram.types import Message
@@ -20,7 +22,6 @@ logger = logging.getLogger(__name__)
 BATCH_FILES = {}
 
 # Add these imports at the top of your file
-from datetime import datetime, timedelta
 import random
 
 AUTO_DELETE_SECONDS = 15  
@@ -42,14 +43,10 @@ async def create_file_buttons(client, sent_message):
         if chat.username:
             invite_link = f"https://t.me/{chat.username}"
         else:
-            invite_link = (await client.create_chat_invite_link(
-                sent_message.chat.id,
-                name=f"FileAccess-{datetime.now().timestamp()}",
-                expire_date=datetime.now() + timedelta(minutes=10),
-                member_limit=1
-            )).invite_link
-        
-        buttons.append([InlineKeyboardButton("📢 Join Channel", url=invite_link)])
+            invite_link = await get_chat_join_link(client, sent_message.chat.id, purpose="file_channel", creates_join_request=False)
+
+        if invite_link:
+            buttons.append([InlineKeyboardButton("📢 Join Channel", url=invite_link)])
         buttons.append([InlineKeyboardButton("🔗 View File", url=message_link)])
     except Exception as e:
         logger.error(f"Error creating invite: {e}")
@@ -73,7 +70,7 @@ async def auto_delete_file(client, message, delay):
     except Exception as e:
         logger.error(f"Error deleting file: {e}")
 
-async def send_file_to_user(client, user_id, file_id, protect_content_flag, file_name=None, file_size=None, file_caption=None):
+async def send_file_to_user(client, user_id, file_id, protect_content_flag, file_name=None, file_size=None, file_caption=None, requester_mention=None):
     try:
         # Generate proper caption
         caption = None
@@ -89,6 +86,10 @@ async def send_file_to_user(client, user_id, file_id, protect_content_flag, file
                 caption = file_caption if file_caption else file_name
         else:
             caption = file_caption if file_caption else file_name
+
+        if requester_mention:
+            mention_line = f"Requested by: {requester_mention}"
+            caption = f"{mention_line}\n\n{caption}" if caption else mention_line
 
         # File sending logic with channel support
         if FILE_CHANNEL_SENDING_MODE and FILE_CHANNELS:
@@ -131,6 +132,17 @@ async def send_file_to_user(client, user_id, file_id, protect_content_flag, file
             protect_content=protect_content_flag,
         )
 
+async def _rotating_prompt(client, user_id, file_id, protected, *, payload=None):
+    buttons = await file_requirements(client, user_id, file_id)
+    if buttons is None:
+        return None
+    buttons.append([retry_file_button(file_id, protected, payload)])
+    return InlineKeyboardMarkup(buttons)
+
+
+_ROTATING_PROMPT_TEXT = "Complete the required channel steps below, then tap Try Again."
+
+
 @Client.on_callback_query(filters.regex(r'^checksubp#') | filters.regex(r'^checksub#'))
 async def checksub_callback(client, callback_query):
     # Extract data from callback
@@ -143,8 +155,21 @@ async def checksub_callback(client, callback_query):
     files = await get_file_details(file_id)
     file_details = files[0] if files else None
     
-    # Check subscription status
-    if await is_subscribed(user_id, client):
+    # Keep the legacy retry gate unchanged unless rotating FSUB is enabled.
+    if RANDOM_FSUB:
+        if not file_details:
+            return await callback_query.answer('No such file exists.', show_alert=True)
+        prompt = await _rotating_prompt(client, user_id, file_id, protect_content_flag)
+        if prompt is not None:
+            try:
+                await callback_query.edit_message_text(_ROTATING_PROMPT_TEXT, reply_markup=prompt)
+            except MessageNotModified:
+                pass
+            return await callback_query.answer('Complete the remaining requirements.', show_alert=True)
+        subscribed = True
+    else:
+        subscribed = await is_subscribed(user_id, client)
+    if subscribed:
         try:
             # Use helper function to send file via channels with proper caption
             await send_file_to_user(
@@ -154,7 +179,8 @@ async def checksub_callback(client, callback_query):
                 protect_content_flag=protect_content_flag,
                 file_name=file_details.file_name if file_details else None,
                 file_size=get_size(file_details.file_size) if file_details else None,
-                file_caption=file_details.caption if file_details else None
+                file_caption=file_details.caption if file_details else None,
+                requester_mention=callback_query.from_user.mention if callback_query.from_user else None
             )
             await callback_query.message.delete()
         except Exception as e:
@@ -175,7 +201,7 @@ async def start(client, message):
     if message.chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP]:
         buttons = [
               [
-                  InlineKeyboardButton(f'ᴏᴛᴛ ᴜᴘᴅᴀᴛᴇs​', url='https://t.me/new_ott_movies3'),
+                  InlineKeyboardButton(f'ᴏᴛᴛ ᴜᴘᴅᴀᴛᴇs​', url='https://t.me/movie_ottupdates'),
                   InlineKeyboardButton(f'ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ', url='https://t.me/mn_movies2'),
                   InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
          ]
@@ -198,7 +224,7 @@ async def start(client, message):
             InlineKeyboardButton('ʜᴇʟᴘ', callback_data='help'),
             InlineKeyboardButton('ᴀʙᴏᴜᴛ', callback_data='about')
         ], [
-             InlineKeyboardButton(f'ᴏᴛᴛ ᴜᴘᴅᴀᴛᴇs​', url='https://t.me/new_ott_movies3'),
+             InlineKeyboardButton(f'ᴏᴛᴛ ᴜᴘᴅᴀᴛᴇs​', url='https://t.me/movie_ottupdates'),
              InlineKeyboardButton(f'ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ', url='https://t.me/mn_movies2')
         ],[
             InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
@@ -214,7 +240,25 @@ async def start(client, message):
             parse_mode=enums.ParseMode.HTML
         )
         return
-    if not await is_subscribed(message.from_user.id, client):
+    if len(message.command) == 2 and message.command[1].startswith('mntgx'):
+        payload = message.command[1]
+        if '_' in payload:
+            searches = payload.split('_', 1)[1]
+        elif '-' in payload:
+            searches = payload.split('-', 1)[1]
+        else:
+            searches = ''
+        search = searches.replace('-', ' ').replace('_', ' ').strip()
+        if search:
+            message.text = search
+            await search_in_pm(client, message)
+        return
+
+    payload = message.command[1]
+    # For catalog links, evaluate both gates together so the initial prompt
+    # can show fixed channels first and the rotating request link second.
+    rotating_catalog = RANDOM_FSUB and payload not in ('subscribe', 'error', 'okay', 'help') and not payload.startswith(('BATCH-', 'DSTORE-'))
+    if not rotating_catalog and not await is_subscribed(message.from_user.id, client):
         links = await create_invite_links(client)
         btn = [[InlineKeyboardButton("🤖 Join Updates Channel", url=url)] for url in links.values()]
 
@@ -240,7 +284,7 @@ async def start(client, message):
             InlineKeyboardButton('ʜᴇʟᴘ', callback_data='help'),
             InlineKeyboardButton('ᴀʙᴏᴜᴛ', callback_data='about')
         ],[
-             InlineKeyboardButton(f'ᴏᴛᴛ ᴜᴘᴅᴀᴛᴇs​', url='https://t.me/new_ott_movies3'),
+             InlineKeyboardButton(f'ᴏᴛᴛ ᴜᴘᴅᴀᴛᴇs​', url='https://t.me/movie_ottupdates'),
              InlineKeyboardButton(f'ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ', url='https://t.me/mn_movies2')
         ],[
             InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
@@ -254,12 +298,6 @@ async def start(client, message):
         )
         return
     
-    if len(message.command) == 2 and message.command[1].startswith('mntgx'):
-        searches = message.command[1].split("-", 1)[1] 
-        search = searches.replace('-',' ')
-        message.text = search 
-        await auto_filter(client, message) 
-        return
     data = message.command[1]
     try:
         pre, file_id = data.split('_', 1)
@@ -362,10 +400,17 @@ async def start(client, message):
 
     files_ = await get_file_details(file_id)           
     if not files_:
-        pre, file_id = ((base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))).decode("ascii")).split("_", 1)
         try:
-            protect_content_flag = True if pre == 'filep' else False
-            
+            decoded = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("ascii")
+            pre, file_id = decoded.split("_", 1)
+        except ValueError:
+            return await message.reply('No such file exist.')
+        protect_content_flag = pre == 'filep'
+        if rotating_catalog:
+            prompt = await _rotating_prompt(client, message.from_user.id, file_id, protect_content_flag, payload=data)
+            if prompt is not None:
+                return await message.reply_text(_ROTATING_PROMPT_TEXT, reply_markup=prompt)
+        try:
             # Use helper function for consistent file sending
             await send_file_to_user(
                 client=client,
@@ -377,6 +422,10 @@ async def start(client, message):
         except:
             pass
         return await message.reply('No such file exist.')
+    if rotating_catalog:
+        prompt = await _rotating_prompt(client, message.from_user.id, file_id, pre == 'filep')
+        if prompt is not None:
+            return await message.reply_text(_ROTATING_PROMPT_TEXT, reply_markup=prompt)
     files = files_[0]
     title = files.file_name
     size=get_size(files.file_size)
@@ -403,6 +452,26 @@ async def start(client, message):
         file_caption=f_caption
     )
                     
+
+
+async def build_fsub_details_text(client) -> str:
+    channels = await db.get_auth_channels()
+    if not channels:
+        return "No FSUB chats configured."
+
+    lines = ["<b>Current FSUB Chats</b>"]
+    for cid in channels:
+        try:
+            chat = await client.get_chat(int(cid))
+            title = chat.title or chat.first_name or "Unknown"
+            link = await get_chat_join_link(client, int(cid), purpose="fsub")
+            if not link:
+                link = "unavailable"
+            lines.append(f"\n• <b>{title}</b>\nID: <code>{cid}</code>\nLink: {link}")
+        except Exception:
+            lines.append(f"\n• ID: <code>{cid}</code>\nLink: unavailable")
+    return "\n".join(lines)
+
 def is_admin(user) -> bool:
     return (
         user.id in ADMINS or
@@ -483,7 +552,7 @@ async def delete(bot, message):
         await msg.edit('This is not supported file format')
         return
     
-    file_id, file_ref = unpack_new_file_id(media.file_id)
+    file_id = normalize_file_id(media.file_id)
 
     result = await Media.collection.delete_one({
         '_id': file_id,

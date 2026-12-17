@@ -4,17 +4,22 @@ import asyncio
 import re
 import ast
 import math
+from urllib.parse import quote_plus
 from pyrogram.errors.exceptions.bad_request_400 import MediaEmpty, PhotoInvalidDimensions, WebpageMediaEmpty
 from Script import script
 import pyrogram
 from database.connections_mdb import active_connection, all_connections, delete_connection, if_active, make_active, \
     make_inactive
-from info import ADMINS, AUTH_USERS, CUSTOM_FILE_CAPTION, AUTH_GROUPS, P_TTI_SHOW_OFF, IMDB, \
-    SINGLE_BUTTON, SPELL_CHECK_REPLY, IMDB_TEMPLATE
+from info import (
+    ADMINS, AUTH_USERS, CUSTOM_FILE_CAPTION, AUTH_GROUPS, P_TTI_SHOW_OFF, IMDB,
+    SINGLE_BUTTON, SPELL_CHECK_REPLY, IMDB_TEMPLATE, DATABASE_URI, DATABASE_URI2, DATABASE_URI3, DATABASE_URI4, DATABASE_URI5,
+    POSTGRES_STORAGE_LIMIT_BYTES, DELETE_USER_SEARCH_MESSAGE, PM_SEARCH_ENABLED,
+    PM_SEARCH_GROUP_LINK, PM_SEARCH_REDIRECT_TEXT, PROTECT_CONTENT, RANDOM_FSUB,
+)
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery
 from pyrogram import Client, filters, enums
 from pyrogram.errors import FloodWait, UserIsBlocked, MessageNotModified, PeerIdInvalid
-from utils import get_size, is_subscribed, get_poster, search_gagala, temp, get_settings, save_group_settings, create_invite_links
+from utils import INDEX_MESSAGE_LINK, get_size, is_subscribed, get_poster, search_gagala, temp, get_settings, save_group_settings, create_invite_links
 from database.users_chats_db import db
 from info import HYPER_MODE
 from database.ia_filterdb import Media, get_file_details, get_search_results
@@ -24,27 +29,138 @@ from database.filters_mdb import (
     get_filters,
 )
 import logging
+import search_profile
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.ERROR)
 
+# Search profiling is owner/admin-only, so normal users never pay for it.
+search_profile.configure(admin for admin in ADMINS if isinstance(admin, int))
+
 BUTTONS = {}
+_RESULT_TOKENS = {}
+_BACKGROUND_TASKS = set()
+MONGO_DB_CAP_BYTES = 536870912
+MONGO_DB_COUNT = len([u for u in (DATABASE_URI, DATABASE_URI2, DATABASE_URI3, DATABASE_URI4, DATABASE_URI5) if u])
 SPELL_CHECK = {}
+_PM_SEARCH_SETTINGS = {
+    'button': SINGLE_BUTTON,
+    'file_secure': PROTECT_CONTENT,
+    'imdb': IMDB,
+    'spell_check': SPELL_CHECK_REPLY,
+    'template': IMDB_TEMPLATE,
+}
 
 
-@Client.on_message(filters.group | filters.private & filters.text & filters.incoming) 
-async def give_filter(client, message):
+async def _search_settings(chat):
+    # Private chats use global defaults, not a database/group cache entry for
+    # every user who searches.
+    if chat.type == enums.ChatType.PRIVATE:
+        return _PM_SEARCH_SETTINGS
+    return await get_settings(chat.id)
+
+
+def _can_search_in_pm(user):
+    return user is not None and user.id not in temp.BANNED_USERS and (
+        not AUTH_USERS or user.id in AUTH_USERS
+    )
+
+
+async def _search_message_filter(_, __, message):
+    if not message.text or message.text.startswith('/'):
+        return False
+    if message.chat.type != enums.ChatType.PRIVATE:
+        return True
+    # Leave indexing submissions and banned-user notices to their own handlers.
+    return (
+        message.from_user is not None
+        and message.from_user.id not in temp.BANNED_USERS
+        and not message.forward_origin
+        and not INDEX_MESSAGE_LINK.search(message.text)
+    )
+
+
+def _file_results(files, settings, *, separator):
+    """Build both result formats with the same /start link and protection flag."""
+    prefix = 'filep' if settings['file_secure'] else 'file'
+    buttons = []
+    lines = []
+    for file in files:
+        link = f"https://t.me/{temp.U_NAME}?start={prefix}_{file.file_id}"
+        size = get_size(file.file_size)
+        if HYPER_MODE:
+            lines.append(f"📁 {size} - [{file.file_name}]({link})")
+        elif settings['button']:
+            buttons.append([InlineKeyboardButton(f"📂[{size}]{separator}{file.file_name}", url=link)])
+        else:
+            buttons.append([
+                InlineKeyboardButton(file.file_name, url=link),
+                InlineKeyboardButton(size, url=link),
+            ])
+    return "\n".join(lines), buttons
+
+
+async def _delete_user_search_message(message):
+    if not DELETE_USER_SEARCH_MESSAGE:
+        return
     try:
         await message.delete()
-    except Exception as e:
-        logger.exception("Failed to delete message:", e)
+    except Exception:
+        logger.exception("Failed to delete user search message")
 
-    k = await manual_filters(client, message)
-    if k == False:
-        await auto_filter(client, message)
+
+async def _send_pm_search_redirect(message):
+    text = PM_SEARCH_REDIRECT_TEXT.format(group_link=PM_SEARCH_GROUP_LINK)
+    buttons = InlineKeyboardMarkup([[
+        InlineKeyboardButton("👇 Join / Open Group", url=PM_SEARCH_GROUP_LINK)
+    ]])
+    await message.reply_text(
+        text=text,
+        reply_markup=buttons,
+        disable_web_page_preview=True,
+    )
+
+
+async def search_in_pm(client, message):
+    if not PM_SEARCH_ENABLED:
+        return await _send_pm_search_redirect(message)
+    if not _can_search_in_pm(message.from_user):
+        return
+    if not RANDOM_FSUB and not await is_subscribed(message.from_user.id, client):
+        links = await create_invite_links(client)
+        buttons = [[InlineKeyboardButton("Join required channel", url=url)] for url in links.values()]
+        return await message.reply_text(
+            "Join the required channels, then send the title again.",
+            reply_markup=InlineKeyboardMarkup(buttons) if buttons else None,
+        )
+    await auto_filter(client, message)
+
+
+@Client.on_message((filters.group | filters.private) & filters.text & filters.incoming
+                   & filters.create(_search_message_filter))
+async def give_filter(client, message):
+    if message.chat.type == enums.ChatType.PRIVATE:
+        await search_in_pm(client, message)
+        if DELETE_USER_SEARCH_MESSAGE and (message.chat.id, message.id) in SPELL_CHECK:
+            _run_in_background(_delete_later(message, 180))
+        else:
+            await _delete_user_search_message(message)
+        return
+
+    await manual_filters(client, message)
+    await auto_filter(client, message)
+    # A spelling suggestion needs the original message as its reply target.
+    if DELETE_USER_SEARCH_MESSAGE and (message.chat.id, message.id) in SPELL_CHECK:
+        _run_in_background(_delete_later(message, 180))
+    else:
+        await _delete_user_search_message(message)
 
 @Client.on_callback_query(filters.regex(r"^next"))
 async def next_page(bot, query):
+    if query.message.chat.type == enums.ChatType.PRIVATE and (
+        not PM_SEARCH_ENABLED or not _can_search_in_pm(query.from_user)
+    ):
+        return await query.answer("Private search is unavailable.", show_alert=True)
     ident, req, key, offset = query.data.split("_")
     if int(req) not in [query.from_user.id, 0]:
         return await query.answer("**Search for Yourself**🔎", show_alert=True)
@@ -59,7 +175,12 @@ async def next_page(bot, query):
         await query.answer(script.OLD_MES, show_alert=True)
         return
 
-    files, n_offset, total = await get_search_results(search, offset=offset, filter=True)
+    search_stats = {} if search_profile.is_admin(query.from_user) else None
+    search_started = search_profile.start()
+    files, n_offset, total, search_time = await get_search_results(
+        search, offset=offset, filter=True, fast=True, return_time=True, stats=search_stats
+    )
+    search_profile.log(query.from_user, search, search_stats, search_started, len(files))
     try:
         n_offset = int(n_offset)
     except:
@@ -68,37 +189,9 @@ async def next_page(bot, query):
     if not files:
         return
 
-    settings = await get_settings(query.message.chat.id)
+    settings = await _search_settings(query.message.chat)
 
-    if HYPER_MODE:
-        cap_lines = []
-        for file in files:
-            file_link = f"https://t.me/{temp.U_NAME}?start=file_{file.file_id}"
-            cap_lines.append(f"📁 {get_size(file.file_size)} - [{file.file_name}]({file_link})")
-        cap_text = "\n".join(cap_lines)
-        btn = []
-    else:
-        if settings['button']:
-            btn = [
-                [
-                    InlineKeyboardButton(
-                        text=f"📂[{get_size(file.file_size)}] ➵ {file.file_name}", callback_data=f'files#{file.file_id}'
-                    ),
-                ]
-                for file in files
-            ]
-        else:
-            btn = [
-                [
-                    InlineKeyboardButton(
-                        text=f"{file.file_name}", callback_data=f'files#{file.file_id}'
-                    ),
-                    InlineKeyboardButton(
-                        text=f"{get_size(file.file_size)}", callback_data=f'files_#{file.file_id}'
-                    ),
-                ]
-                for file in files
-            ]
+    cap_text, btn = _file_results(files, settings, separator=" ➵ ")
 
     if 0 < offset <= 10:
         off_set = 0
@@ -149,30 +242,44 @@ async def next_page(bot, query):
 
 @Client.on_callback_query(filters.regex(r"^spol")) 
 async def advantage_spoll_choker(bot, query):
+    if query.message.chat.type == enums.ChatType.PRIVATE and (
+        not PM_SEARCH_ENABLED or not _can_search_in_pm(query.from_user)
+    ):
+        return await query.answer("Private search is unavailable.", show_alert=True)
     _, user, movie_ = query.data.split('#')
     if int(user) != 0 and query.from_user.id != int(user):
         return await query.answer("Search for Yourself🔎", show_alert=True)
     if movie_ == "close_spellcheck":
         return await query.message.delete()
-    movies = SPELL_CHECK.get(query.message.reply_to_message.id)
+    original = query.message.reply_to_message
+    movies = SPELL_CHECK.get((query.message.chat.id, original.id)) if original else None
     if not movies:
         return await query.answer(script.OLD_MES, show_alert=True)#script change
     movie = movies[(int(movie_))]
     await query.answer(script.CHK_MOV_ALRT)#script change
-    k = await manual_filters(bot, query.message, text=movie)
-    if k == False:
-        files, offset, total_results = await get_search_results(movie, offset=0, filter=True)
-        if files:
-            k = (movie, files, offset, total_results)
-            await auto_filter(bot, query, k)
-        else:
-            k = await query.message.edit(script.MOV_NT_FND)#script change
-            await asyncio.sleep(10)
-            await k.delete()
+    if query.message.chat.type != enums.ChatType.PRIVATE:
+        await manual_filters(bot, query.message, text=movie)
+    files, offset, total_results, search_time = await get_search_results(
+        movie, offset=0, filter=True, fast=True, return_time=True
+    )
+    if files:
+        result = (movie, files, offset, total_results, search_time)
+        await auto_filter(bot, query, result)
+    else:
+        result = await query.message.edit(script.MOV_NT_FND)
+        _run_in_background(_delete_later(result, 10))
 
 
 @Client.on_callback_query()
 async def cb_handler(client: Client, query: CallbackQuery):
+    if query.data.startswith('mongo:'):
+        from plugins.mongo_sender import handle_mongo_callback
+
+        return await handle_mongo_callback(client, query)
+    if query.data.startswith('dedup:'):
+        from plugins.catalog_duplicates import handle_duplicate_confirmation
+
+        return await handle_duplicate_confirmation(client, query)
     if query.data == "close_data":
         await query.message.delete()
     elif query.data == "delallconfirm":
@@ -362,6 +469,10 @@ async def cb_handler(client: Client, query: CallbackQuery):
             await query.answer(alert, show_alert=True)
     if query.data.startswith("file"):
         ident, file_id = query.data.split("#")
+        if ident in ('files', 'files_'):
+            ident = 'file'
+        if RANDOM_FSUB:
+            return await query.answer(url=f"https://t.me/{temp.U_NAME}?start={ident}_{file_id}")
         files_ = await get_file_details(file_id)
         if not files_:
             return await query.answer('No such file exist.')
@@ -399,6 +510,10 @@ async def cb_handler(client: Client, query: CallbackQuery):
         except Exception as e:
             await query.answer(url=f"https://t.me/{temp.U_NAME}?start={ident}_{file_id}")
     elif query.data.startswith("checksub"):
+        if RANDOM_FSUB:
+            from plugins.commands import checksub_callback
+
+            return await checksub_callback(client, query)
         if not await is_subscribed(query.from_user.id, client):
             await query.answer("I Like Your Smartness, But Don't Be Oversmart", show_alert=True)
             return
@@ -460,6 +575,10 @@ async def cb_handler(client: Client, query: CallbackQuery):
         await query.answer('Piracy Is Crime')
     elif query.data == "help":
         buttons = [[
+            InlineKeyboardButton('◀️ Pʀᴇᴠ', callback_data='help_page_5'),
+            InlineKeyboardButton('1/6', callback_data='pages'),
+            InlineKeyboardButton('Nᴇxᴛ ▶️', callback_data='help_page_1')
+        ], [
             InlineKeyboardButton('Mᴀɴᴜᴀʟ Fɪʟᴛᴇʀ', callback_data='manuelfilter'),
             InlineKeyboardButton('Aᴜᴛᴏ Fɪʟᴛᴇʀ', callback_data='autofilter')
         ], [
@@ -467,13 +586,44 @@ async def cb_handler(client: Client, query: CallbackQuery):
             InlineKeyboardButton('Exᴛʀᴀ Tʜɪɴɢs', callback_data='extra')
         ], [
             InlineKeyboardButton('Hᴏᴍᴇ', callback_data='start'),
-            InlineKeyboardButton('Bᴀᴄᴋ', callback_data='start')
-        ],[
             InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
-            ]]
+        ]]
         reply_markup = InlineKeyboardMarkup(buttons)
         await query.message.edit_text(
-            text=script.HELP_TXT.format(query.from_user.mention),
+            text=f"{script.HELP_TXT.format(query.from_user.mention)}\n\n{script.HELP_PAGES[0]}",
+            reply_markup=reply_markup,
+            parse_mode=enums.ParseMode.HTML
+        )
+    elif query.data.startswith("help_page_"):
+        try:
+            page = int(query.data.rsplit("_", 1)[1])
+        except ValueError:
+            return await query.answer("Invalid help page", show_alert=True)
+
+        total_pages = len(script.HELP_PAGES)
+        if page < 0 or page >= total_pages:
+            return await query.answer("Invalid help page", show_alert=True)
+
+        prev_page = (page - 1) % total_pages
+        next_page = (page + 1) % total_pages
+
+        buttons = [[
+            InlineKeyboardButton('◀️ Pʀᴇᴠ', callback_data=f'help_page_{prev_page}'),
+            InlineKeyboardButton(f'{page + 1}/{total_pages}', callback_data='pages'),
+            InlineKeyboardButton('Nᴇxᴛ ▶️', callback_data=f'help_page_{next_page}')
+        ], [
+            InlineKeyboardButton('Mᴀɴᴜᴀʟ Fɪʟᴛᴇʀ', callback_data='manuelfilter'),
+            InlineKeyboardButton('Aᴜᴛᴏ Fɪʟᴛᴇʀ', callback_data='autofilter')
+        ], [
+            InlineKeyboardButton('Cᴏɴɴᴇᴄᴛɪᴏɴ', callback_data='coct'),
+            InlineKeyboardButton('Exᴛʀᴀ Tʜɪɴɢs', callback_data='extra')
+        ], [
+            InlineKeyboardButton('Hᴏᴍᴇ', callback_data='start'),
+            InlineKeyboardButton('ʀᴇᴘᴏ', url='https://github.com/mn-bots/ShobanaFilterBot')
+        ]]
+        reply_markup = InlineKeyboardMarkup(buttons)
+        await query.message.edit_text(
+            text=f"{script.HELP_TXT.format(query.from_user.mention)}\n\n{script.HELP_PAGES[page]}",
             reply_markup=reply_markup,
             parse_mode=enums.ParseMode.HTML
         )
@@ -578,16 +728,23 @@ async def cb_handler(client: Client, query: CallbackQuery):
         users = await db.total_users_count()
         chats = await db.total_chat_count()
         monsize = await db.get_db_size()
-        free = 536870912 - monsize
+        if DATABASE_URI:
+            free_value = max(0, (MONGO_DB_CAP_BYTES * max(MONGO_DB_COUNT, 1)) - monsize)
+            free = get_size(free_value)
+        else:
+            if POSTGRES_STORAGE_LIMIT_BYTES > 0:
+                free_value = max(0, POSTGRES_STORAGE_LIMIT_BYTES - monsize)
+                free = get_size(free_value)
+            else:
+                free = "Plan based (set POSTGRES_STORAGE_LIMIT_BYTES)"
         monsize = get_size(monsize)
-        free = get_size(free)
         await query.message.edit_text(
             text=script.STATUS_TXT.format(total, users, chats, monsize, free),
             reply_markup=reply_markup,
             parse_mode=enums.ParseMode.HTML
         )
     elif query.data == "rfrsh":
-        await query.answer("Fetching MongoDb DataBase")
+        await query.answer("Refreshing database stats")
         buttons = [[
             InlineKeyboardButton('ʙᴀᴄᴋ', callback_data='help'),
             InlineKeyboardButton('♻️', callback_data='rfrsh'),
@@ -598,9 +755,16 @@ async def cb_handler(client: Client, query: CallbackQuery):
         users = await db.total_users_count()
         chats = await db.total_chat_count()
         monsize = await db.get_db_size()
-        free = 536870912 - monsize
+        if DATABASE_URI:
+            free_value = max(0, (MONGO_DB_CAP_BYTES * max(MONGO_DB_COUNT, 1)) - monsize)
+            free = get_size(free_value)
+        else:
+            if POSTGRES_STORAGE_LIMIT_BYTES > 0:
+                free_value = max(0, POSTGRES_STORAGE_LIMIT_BYTES - monsize)
+                free = get_size(free_value)
+            else:
+                free = "Plan based (set POSTGRES_STORAGE_LIMIT_BYTES)"
         monsize = get_size(monsize)
-        free = get_size(free)
         await query.message.edit_text(
             text=script.STATUS_TXT.format(total, users, chats, monsize, free),
             reply_markup=reply_markup,
@@ -661,82 +825,98 @@ async def cb_handler(client: Client, query: CallbackQuery):
             await query.message.edit_reply_markup(reply_markup)
     await query.answer('Piracy Is Crime')
 
+def _run_in_background(coro):
+    # Keep strong references until cleanup finishes, and avoid occupying a
+    # Pyrogram dispatcher worker while a result remains visible.
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+
+async def _send_search_profile(message, stats, started_at):
+    line = search_profile.summary(stats, started_at)
+    if not line:
+        return
+    try:
+        note = await message.reply_text(line, quote=True, disable_web_page_preview=True)
+    except Exception:
+        logger.exception("Failed to send the search profile")
+        return
+    _run_in_background(_delete_later(note, 120))
+
+
+async def _delete_later(message, delay):
+    try:
+        await asyncio.sleep(delay)
+        await message.delete()
+    except Exception:
+        logger.exception("Failed to delete expired message")
+
+
+async def _expire_result(message, key, token):
+    try:
+        await _delete_later(message, 300)
+    finally:
+        # A newer search can reuse the same original message (spell check).
+        if key is not None and _RESULT_TOKENS.get(key) is token:
+            _RESULT_TOKENS.pop(key, None)
+            BUTTONS.pop(key, None)
+
+
+async def _expire_spell_check(message, key, movies):
+    try:
+        await _delete_later(message, 180)
+    finally:
+        if SPELL_CHECK.get(key) is movies:
+            SPELL_CHECK.pop(key, None)
+
+
 async def auto_filter(client, msg, spoll=False):
+    search_stats = None
+    search_started = None
     if not spoll:
         message = msg
-        settings = await get_settings(message.chat.id)
+        settings = await _search_settings(message.chat)
         if message.text.startswith("/"): return  # ignore commands
         if re.findall(r"((^\/|^,|^!|^\.|^[\U0001F600-\U000E007F]).*)", message.text):
             return
         if 2 < len(message.text) < 100:
             search = message.text
-            files, offset, total_results = await get_search_results(search.lower(), offset=0, filter=True)
+            search_stats = {} if search_profile.is_admin(message.from_user) else None
+            search_started = search_profile.start()
+            files, offset, total_results, search_time = await get_search_results(
+                search.lower(), offset=0, filter=True, fast=True, return_time=True, stats=search_stats
+            )
+            search_profile.log(message.from_user, search.lower(), search_stats, search_started, len(files))
             if not files:
                 if settings["spell_check"]:
                     return await advantage_spell_chok(client, msg)
-                else:
-                    return
+                if message.chat.type == enums.ChatType.PRIVATE:
+                    return await message.reply_text("No matching files found. Try another title.")
+                return
         else:
             return
     else:
-        settings = await get_settings(msg.message.chat.id)
+        settings = await _search_settings(msg.message.chat)
         message = msg.message.reply_to_message  # msg is CallbackQuery
-        search, files, offset, total_results = spoll
-
-    pre = 'filep' if settings['file_secure'] else 'file'
-
-    if HYPER_MODE:
-        cap_lines = []
-        for file in files:
-            file_link = f"https://t.me/{temp.U_NAME}?start={pre}_{file.file_id}"
-            cap_lines.append(f"📁 {get_size(file.file_size)} - [{file.file_name}]({file_link})")
-        cap_text = "\n".join(cap_lines)
-
-        btn = []
-        if offset != "":
-            key = f"{message.chat.id}-{message.id}"
-            BUTTONS[key] = search
-            req = message.from_user.id if message.from_user else 0
-            btn.append([
-                InlineKeyboardButton(text=f"📃 1/{math.ceil(int(total_results) / 10)}", callback_data="pages"),
-                InlineKeyboardButton(text="NEXT ▶️", callback_data=f"next_{req}_{key}_{offset}")
-            ])
+        if len(spoll) == 5:
+            search, files, offset, total_results, search_time = spoll
         else:
-            btn.append([InlineKeyboardButton(text="📃 1/1", callback_data="pages")])
+            search, files, offset, total_results = spoll
+            search_time = 0
+
+    cap_text, btn = _file_results(files, settings, separator="--")
+    key = None
+    if offset != "":
+        key = f"{message.chat.id}-{message.id}"
+        BUTTONS[key] = search
+        req = message.from_user.id if message.from_user else 0
+        btn.append([
+            InlineKeyboardButton(text=f"📃 1/{math.ceil(int(total_results) / 10)}", callback_data="pages"),
+            InlineKeyboardButton(text="NEXT ▶️", callback_data=f"next_{req}_{key}_{offset}")
+        ])
     else:
-        if settings["button"]:
-            btn = [
-                [
-                    InlineKeyboardButton(
-                        text=f"📂[{get_size(file.file_size)}]--{file.file_name}", callback_data=f'{pre}#{file.file_id}'
-                    ),
-                ]
-                for file in files
-            ]
-        else:
-            btn = [
-                [
-                    InlineKeyboardButton(
-                        text=f"{file.file_name}",
-                        callback_data=f'{pre}#{file.file_id}',
-                    ),
-                    InlineKeyboardButton(
-                        text=f"{get_size(file.file_size)}",
-                        callback_data=f'{pre}#{file.file_id}',
-                    ),
-                ]
-                for file in files
-            ]
-        if offset != "":
-            key = f"{message.chat.id}-{message.id}"
-            BUTTONS[key] = search
-            req = message.from_user.id if message.from_user else 0
-            btn.append([
-                InlineKeyboardButton(text=f"📃 1/{math.ceil(int(total_results) / 10)}", callback_data="pages"),
-                InlineKeyboardButton(text="NEXT ▶️", callback_data=f"next_{req}_{key}_{offset}")
-            ])
-        else:
-            btn.append([InlineKeyboardButton(text="📃 1/1", callback_data="pages")])
+        btn.append([InlineKeyboardButton(text="📃 1/1", callback_data="pages")])
 
     imdb = await get_poster(search, file=(files[0]).file_name) if settings["imdb"] else None
     TEMPLATE = settings['template']
@@ -783,8 +963,7 @@ async def auto_filter(client, msg, spoll=False):
                 caption=cap[:1024],
                 reply_markup=InlineKeyboardMarkup(btn)
             )
-            await asyncio.sleep(300)
-            await delauto.delete()
+            result_message = delauto
         except (MediaEmpty, PhotoInvalidDimensions, WebpageMediaEmpty):
             pic = imdb.get('poster')
             poster = pic.replace('.jpg', "._V1_UX360.jpg")
@@ -793,13 +972,11 @@ async def auto_filter(client, msg, spoll=False):
                 caption=cap[:1024],
                 reply_markup=InlineKeyboardMarkup(btn)
             )
-            await asyncio.sleep(300)
-            await delau.delete()
+            result_message = delau
         except Exception as e:
             logger.exception(e)
             audel = await message.reply_text(cap, reply_markup=InlineKeyboardMarkup(btn))
-            await asyncio.sleep(300)
-            await audel.delete()
+            result_message = audel
     else:
         if HYPER_MODE:
             autodel = await message.reply_text(
@@ -811,8 +988,16 @@ async def auto_filter(client, msg, spoll=False):
         else:
             autodel = await message.reply_text(cap, reply_markup=InlineKeyboardMarkup(btn))
 
-        await asyncio.sleep(300)
-        await autodel.delete()
+        result_message = autodel
+
+    token = object()
+    if key is not None:
+        _RESULT_TOKENS[key] = token
+    _run_in_background(_expire_result(result_message, key, token))
+
+    if search_stats is not None:
+        # Owner/admin searches get the timing line right under the results too.
+        _run_in_background(_send_search_profile(result_message, search_stats, search_started))
 
     if spoll:
         await msg.message.delete()
@@ -822,8 +1007,6 @@ async def advantage_spell_chok(client, msg):
     mv_id = msg.id
     mv_rqst = msg.text
     reqstr1 = msg.from_user.id if msg.from_user else 0
-    reqstr = await client.get_users(reqstr1)
-    settings = await get_settings(msg.chat.id)
     query = re.sub(
         r"\b(pl(i|e)*?(s|z+|ease|se|ese|(e+)s(e)?)|((send|snd|giv(e)?|gib)(\sme)?)|movie(s)?|new|latest|br((o|u)h?)*|^h(e|a)?(l)*(o)*|mal(ayalam)?|t(h)?amil|file|that|find|und(o)*|kit(t(i|y)?)?o(w)?|thar(u)?(o)*w?|kittum(o)*|aya(k)*(um(o)*)?|full\smovie|any(one)|with\ssubtitle(s)?)",
         "", msg.text, flags=re.IGNORECASE)  # plis contribute some common words
@@ -832,12 +1015,14 @@ async def advantage_spell_chok(client, msg):
         movies = await get_poster(mv_rqst, bulk=True)
     except Exception as e:
         logger.exception(e)
-        reqst_gle = mv_rqst.replace(" ", "+")
+        # quote_plus percent-encodes unicode/emoji/newlines; Telegram rejects
+        # raw non-ASCII button URLs with BUTTON_URL_INVALID.
+        reqst_gle = quote_plus(mv_rqst)
         button = [[
-                 InlineKeyboardButton('ENG', 'esp'),
-                 InlineKeyboardButton('MAL', 'msp'),
-                 InlineKeyboardButton('HIN', 'hsp'),
-                 InlineKeyboardButton('TAM', 'tsp')
+                 InlineKeyboardButton('ENG', callback_data='esp'),
+                 InlineKeyboardButton('MAL', callback_data='msp'),
+                 InlineKeyboardButton('HIN', callback_data='hsp'),
+                 InlineKeyboardButton('TAM', callback_data='tsp')
         ],[
                  InlineKeyboardButton('🔍 ɢᴏᴏɢʟᴇ 🔎', url=f"https://www.google.com/search?q={reqst_gle}")
              ]]
@@ -847,17 +1032,18 @@ async def advantage_spell_chok(client, msg):
             reply_markup=InlineKeyboardMarkup(button),
             reply_to_message_id=msg.id
         )
-        await asyncio.sleep(45)
-        await k.delete()      
+        _run_in_background(_delete_later(k, 45))
         return
     movielist = []
     if not movies:
-        reqst_gle = mv_rqst.replace(" ", "+")
+        # quote_plus percent-encodes unicode/emoji/newlines; Telegram rejects
+        # raw non-ASCII button URLs with BUTTON_URL_INVALID.
+        reqst_gle = quote_plus(mv_rqst)
         button = [[
-                 InlineKeyboardButton('ENG', 'esp'),
-                 InlineKeyboardButton('MAL', 'msp'),
-                 InlineKeyboardButton('HIN', 'hsp'),
-                 InlineKeyboardButton('TAM', 'tsp')
+                 InlineKeyboardButton('ENG', callback_data='esp'),
+                 InlineKeyboardButton('MAL', callback_data='msp'),
+                 InlineKeyboardButton('HIN', callback_data='hsp'),
+                 InlineKeyboardButton('TAM', callback_data='tsp')
         ],[
                  InlineKeyboardButton('🔍 ɢᴏᴏɢʟᴇ 🔎', url=f"https://www.google.com/search?q={reqst_gle}")
              ]]
@@ -867,11 +1053,14 @@ async def advantage_spell_chok(client, msg):
             reply_markup=InlineKeyboardMarkup(button),
             reply_to_message_id=msg.id
         )
-        await asyncio.sleep(60)
-        await k.delete()
+        _run_in_background(_delete_later(k, 60))
         return
-    movielist = [movie.get('title') for movie in movies]
-    SPELL_CHECK[mv_id] = movielist
+    movielist = [movie.get('title') for movie in movies if movie.get('title')]
+    if not movielist:
+        return
+
+    key = (msg.chat.id, mv_id)
+    SPELL_CHECK[key] = movielist
     btn = [
         [
             InlineKeyboardButton(
@@ -887,9 +1076,7 @@ async def advantage_spell_chok(client, msg):
         reply_markup=InlineKeyboardMarkup(btn),
         reply_to_message_id=msg.id
     )
-    await asyncio.sleep(180)
-    await spell_check_del.delete()
-
+    _run_in_background(_expire_spell_check(spell_check_del, key, movielist))
 
 
 async def manual_filters(client, message, text=False):

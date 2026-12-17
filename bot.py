@@ -18,10 +18,11 @@ logging.getLogger("asyncio").setLevel(logging.CRITICAL - 1)
 
 import tgcrypto
 from pyrogram import Client, __version__
+from pyrogram.types import BotCommand
 from pyrogram.raw.all import layer
-from database.ia_filterdb import Media
+from database.ia_filterdb import Media, close_search_worker
 from database.users_chats_db import db
-from info import SESSION, API_ID, API_HASH, BOT_TOKEN, LOG_STR, LOG_CHANNEL, KEEP_ALIVE_URL, DEFAULT_AUTH_CHANNELS
+from info import SESSION, API_ID, API_HASH, BOT_TOKEN, LOG_STR, LOG_CHANNEL, KEEP_ALIVE_URL, DEFAULT_AUTH_CHANNELS, RANDOM_FSUB
 from utils import temp
 from typing import Union, Optional, AsyncGenerator
 from pyrogram import types
@@ -35,8 +36,33 @@ pyroutils.MIN_CHAT_ID = -999999999999
 pyroutils.MIN_CHANNEL_ID = -100999999999999
 
 from plugins.webcode import bot_run
+from plugins.new_updates import run_daily_summary
 
 PORT_CODE = environ.get("PORT", "8080")
+
+
+BOT_COMMANDS = [
+    BotCommand("start", "Start the bot"),
+    BotCommand("movies", "Latest added movies"),
+    BotCommand("series", "Latest added series"),
+    BotCommand("connect", "Connect group to PM"),
+    BotCommand("disconnect", "Disconnect active chat"),
+    BotCommand("connections", "Show your connections"),
+    BotCommand("settings", "Open group settings"),
+    BotCommand("filter", "Create manual filter"),
+    BotCommand("filters", "List filters"),
+    BotCommand("imdb", "Search movie/series info"),
+    BotCommand("mnsearch", "Search movie/series info"),
+    BotCommand("search", "Search from external sources"),
+    BotCommand("deletefiles", "Bulk delete indexed files"),
+    BotCommand("dedup", "Preview duplicate catalog cleanup (bot admin)"),
+    BotCommand("mongo", "Distribute catalog files to channels (bot admin)"),
+    BotCommand("stats", "Show database statistics"),
+    BotCommand("ping", "Check bot ping")
+]
+if RANDOM_FSUB:
+    BOT_COMMANDS.append(BotCommand("randomfsub", "Manage rotating force-subscribe (bot admin)"))
+
 
 
 # ✅ Add this block
@@ -82,7 +108,7 @@ class Bot(Client):
         temp.BANNED_USERS = b_users
         temp.BANNED_CHATS = b_chats
         await super().start()
-        await Media.ensure_indexes()
+        await asyncio.gather(Media.ensure_indexes(), db.ensure_indexes())
         me = await self.get_me()
         temp.ME = me.id
         temp.U_NAME = me.username
@@ -94,6 +120,8 @@ class Bot(Client):
 
         logging.info(f"{me.first_name} running on Pyrogram v{__version__} (Layer {layer}) started on {me.username}.")
         logging.info(LOG_STR)
+        await self.set_bot_commands(BOT_COMMANDS)
+        logging.info("Bot commands synced successfully.")
         await self.send_message(chat_id=LOG_CHANNEL, text=script.RESTART_TXT)
 
         print("mntg4u</>")
@@ -106,6 +134,7 @@ class Bot(Client):
 
         asyncio.create_task(self.kulasthree())
         asyncio.create_task(keep_alive())
+        asyncio.create_task(run_daily_summary(self))
 
         client = webserver.AppRunner(await bot_run())
         await client.setup()
@@ -113,7 +142,10 @@ class Bot(Client):
         await webserver.TCPSite(client, bind_address, PORT_CODE).start()
 
     async def stop(self, *args):
-        await super().stop()
+        try:
+            await super().stop()
+        finally:
+            await close_search_worker()
         logging.info("Bot stopped. Bye.")
 
     async def iter_messages(
@@ -133,5 +165,5 @@ class Bot(Client):
                 current += 1
 
 
-app = Bot()
-app.run()
+if __name__ == "__main__":
+    Bot().run()

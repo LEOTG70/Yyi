@@ -4,7 +4,6 @@
 import logging
 from pyrogram.errors import InputUserDeactivated, UserNotParticipant, FloodWait, UserIsBlocked, PeerIdInvalid
 from info import LONG_IMDB_DESCRIPTION, MAX_LIST_ELM
-from imdb import IMDb
 import asyncio
 from pyrogram.types import Message, InlineKeyboardButton
 from pyrogram import enums
@@ -12,21 +11,26 @@ from typing import Union
 import re
 import os
 from datetime import datetime
-from typing import List
+from typing import List, Optional
 from database.users_chats_db import db
 from bs4 import BeautifulSoup
 import requests
+from imdb_client import best_match, search_titles, title_details
 
 #  @MrMNTG @MusammilN
 #please give credits https://github.com/MN-BOTS/ShobanaFilterBot
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
+INDEX_MESSAGE_LINK = re.compile(
+    r"(https://)?(t\.me/|telegram\.me/|telegram\.dog/)(c/)?(\d+|[a-zA-Z_0-9]+)/(\d+)$"
+)
+
 BTN_URL_REGEX = re.compile(
     r"(\[([^\[]+?)\]\((buttonurl|buttonalert):(?:/{0,2})(.+?)(:same)?\))"
 )
 
-imdb = IMDb() 
+HTTP_TIMEOUT = 10
 
 BANNED = {}
 SMART_OPEN = '“'
@@ -49,60 +53,124 @@ class temp(object):
 #please give credits https://github.com/MN-BOTS/ShobanaFilterBot
 from pyrogram.enums import ChatMemberStatus
 from database.users_chats_db import db
-from info import REQUEST_FSUB_MODE  # Import from your info.py
+from info import RANDOM_FSUB, REQUEST_FSUB_MODE
 
 JOIN_REQUEST_USERS = {}
 
-async def is_subscribed(user_id: int, client) -> bool:
-    auth_channels = await db.get_auth_channels()
+async def get_fixed_fsub_channels():
+    if RANDOM_FSUB:
+        from random_fsub import rotation
+
+        fixed = await rotation.fixed()
+        if fixed is not None:
+            return [fixed]
+    return await db.get_auth_channels()
+
+
+async def is_subscribed(user_id: int, client, *, channels=None) -> bool:
+    auth_channels = await get_fixed_fsub_channels() if channels is None else channels
     if not auth_channels:
         return True  # No channels to check
 
-    # Check if user is joined in channels
-    joined_all = True
+    requested_channels = set()
+    if REQUEST_FSUB_MODE:
+        requested_channels = set(JOIN_REQUEST_USERS.get(user_id, set()))
+        try:
+            requested_channels.update(await db.get_join_user_channels(user_id))
+        except Exception as e:
+            logger.warning("Unable to load join request users from database: %s", e)
+
     for channel in auth_channels:
+        is_member = False
         try:
             member = await client.get_chat_member(channel, user_id)
-            if member.status not in [
+            if member.status in [
                 ChatMemberStatus.MEMBER,
                 ChatMemberStatus.ADMINISTRATOR,
                 ChatMemberStatus.OWNER,
             ]:
-                joined_all = False
-                break
+                is_member = True
         except Exception:
-            joined_all = False
-            break
+            pass
 
-    if joined_all:
-        return True
+        if is_member:
+            continue  # Channel satisfied via membership/admin
 
-    # If REQUEST_FSUB_MODE is True, check join requests
-    if REQUEST_FSUB_MODE:
-        requested_channels = JOIN_REQUEST_USERS.get(user_id, set())
-        if set(auth_channels).issubset(requested_channels):
-            return True
+        # If REQUEST_FSUB_MODE is enabled, also accept a pending join request
+        if REQUEST_FSUB_MODE and channel in requested_channels:
+            continue  # Channel satisfied via join request
 
-    return False
+        # Channel not satisfied by either condition
+        return False
 
-async def create_invite_links(client) -> dict:
+    return True
+
+async def get_or_create_invite_link(client, channel: int, purpose: str, **kwargs) -> Optional[str]:
+    cached_link = await db.get_invite_link(channel, purpose)
+    if cached_link:
+        return cached_link
+
+    try:
+        invite = await client.create_chat_invite_link(
+            channel,
+            name=kwargs.pop("name", "BotAccess"),
+            **kwargs,
+        )
+    except Exception as e:
+        logger.warning("Unable to create invite link for %s: %s", channel, e)
+        return None
+
+    await db.save_invite_link(channel, purpose, invite.invite_link)
+    return invite.invite_link
+
+
+async def get_chat_join_link(
+    client,
+    channel: int,
+    purpose: str = "fsub",
+    creates_join_request: Optional[bool] = None,
+) -> Optional[str]:
+    try:
+        chat = await client.get_chat(int(channel))
+        if chat.username:
+            return f"https://t.me/{chat.username}"
+    except Exception:
+        pass
+
+    join_request_mode = REQUEST_FSUB_MODE if creates_join_request is None else creates_join_request
+    purpose_key = f"{purpose}:request" if join_request_mode else f"{purpose}:direct"
+    return await get_or_create_invite_link(
+        client,
+        int(channel),
+        purpose_key,
+        creates_join_request=join_request_mode,
+        name="BotAuthAccess",
+    )
+
+
+async def create_invite_links(client, *, channels=None) -> dict:
     links = {}
-    auth_channels = await db.get_auth_channels()
+    auth_channels = await get_fixed_fsub_channels() if channels is None else channels
     for channel in auth_channels:
-        try:
-            invite = await client.create_chat_invite_link(
-                channel,
-                creates_join_request=REQUEST_FSUB_MODE,  # Only enable join requests if REQUEST_FSUB_MODE is True
-                name="BotAuthAccess"
-            )
-            links[channel] = invite.invite_link
-        except Exception:
-            continue
+        link = await get_chat_join_link(client, int(channel), purpose="fsub")
+        if link:
+            links[channel] = link
     return links
 
 #  @MrMNTG @MusammilN
 #please give credits https://github.com/MN-BOTS/ShobanaFilterBot
-async def get_poster(query, bulk=False, id=False, file=None):
+
+
+def search_imdb(query, page=1):
+    """Search IMDb through the ayyodb package (see ``imdb_client``)."""
+    return search_titles(query, page=page)
+
+
+async def search_imdb_async(query, page=1):
+    return await asyncio.to_thread(search_imdb, query, page)
+
+
+async def get_poster(query, bulk=False, id=False, file=None, kind=None):
     if not id:
         # https://t.me/GetTGLink/4183
         query = (query.strip()).lower()
@@ -117,68 +185,73 @@ async def get_poster(query, bulk=False, id=False, file=None):
                 year = list_to_str(year[:1]) 
         else:
             year = None
-        movieid = imdb.search_movie(title.lower(), results=10)
-        if not movieid:
+        try:
+            search_data = await search_imdb_async(title, page=1)
+        except Exception as e:
+            logger.warning("IMDb search unavailable for %r: %s", title, e)
+            return None
+        movie_list = search_data.get("results") or []
+        if not movie_list:
             return None
         if year:
-            filtered=list(filter(lambda k: str(k.get('year')) == str(year), movieid))
+            filtered = [m for m in movie_list if str(m.get("Year")) == str(year)]
             if not filtered:
-                filtered = movieid
+                filtered = movie_list
         else:
-            filtered = movieid
-        movieid=list(filter(lambda k: k.get('kind') in ['movie', 'tv series'], filtered))
-        if not movieid:
-            movieid = filtered
+            filtered = movie_list
+        movie_list = [m for m in filtered if m.get("Type") in ["movie", "series", "tvseries"]] or filtered
         if bulk:
-            return movieid
-        movieid = movieid[0].movieID
+            return movie_list
+        # Search results are ranked by the source's own relevance signal; pick the
+        # title that actually matches the request instead of trusting result #1.
+        movieid = (best_match(movie_list, title, year) or movie_list[0]).get("imdbID")
     else:
         movieid = query
-    movie = imdb.get_movie(movieid)
-    if movie.get("original air date"):
-        date = movie["original air date"]
-    elif movie.get("year"):
-        date = movie.get("year")
-    else:
-        date = "N/A"
-    plot = ""
-    if not LONG_IMDB_DESCRIPTION:
-        plot = movie.get('plot')
-        if plot and len(plot) > 0:
-            plot = plot[0]
-    else:
-        plot = movie.get('plot outline')
+
+    try:
+        movie = await asyncio.to_thread(title_details, movieid)
+    except Exception as e:
+        # Never let an IMDb outage break the search reply or the caption queue.
+        logger.warning("IMDb details unavailable for %s: %s", movieid, e)
+        return None
+
+    plot = movie.get("Plot") or ""
     if plot and len(plot) > 800:
-        plot = plot[0:800] + "..."
+        plot = plot[:800] + "..."
+
+    # ayyo-db's title detail has no Type, so fall back to the kind carried by the
+    # search button in the callback data (old buttons have none at all).
+    title_type = movie.get("Type")
+    kind_value = title_type if title_type not in (None, "N/A") else (kind or "movie")
 
     return {
-        'title': movie.get('title'),
-        'votes': movie.get('votes'),
-        "aka": list_to_str(movie.get("akas")),
-        "seasons": movie.get("number of seasons"),
-        "box_office": movie.get('box office'),
-        'localized_title': movie.get('localized title'),
-        'kind': movie.get("kind"),
-        "imdb_id": f"tt{movie.get('imdbID')}",
-        "cast": list_to_str(movie.get("cast")),
-        "runtime": list_to_str(movie.get("runtimes")),
-        "countries": list_to_str(movie.get("countries")),
-        "certificates": list_to_str(movie.get("certificates")),
-        "languages": list_to_str(movie.get("languages")),
-        "director": list_to_str(movie.get("director")),
-        "writer":list_to_str(movie.get("writer")),
-        "producer":list_to_str(movie.get("producer")),
-        "composer":list_to_str(movie.get("composer")) ,
-        "cinematographer":list_to_str(movie.get("cinematographer")),
-        "music_team": list_to_str(movie.get("music department")),
-        "distributors": list_to_str(movie.get("distributors")),
-        'release_date': date,
-        'year': movie.get('year'),
-        'genres': list_to_str(movie.get("genres")),
-        'poster': movie.get('full-size cover url'),
+        'title': movie.get('Title'),
+        'votes': "N/A",
+        "aka": "N/A",
+        "seasons": "N/A",
+        "box_office": "N/A",
+        'localized_title': movie.get('Title'),
+        'kind': kind_value,
+        "imdb_id": movie.get('imdbID'),
+        "cast": movie.get("Stars", "N/A"),
+        "runtime": movie.get("Runtime", "N/A"),
+        "countries": "N/A",
+        "certificates": "N/A",
+        "languages": movie.get("Language", "N/A"),
+        "director": movie.get("Director", "N/A"),
+        "writer": movie.get("Writer", "N/A"),
+        "producer": "N/A",
+        "composer": "N/A",
+        "cinematographer": "N/A",
+        "music_team": "N/A",
+        "distributors": "N/A",
+        'release_date': movie.get("ReleaseDate") or movie.get("Year") or "N/A",
+        'year': movie.get('Year'),
+        'genres': movie.get("Genres", "N/A"),
+        'poster': movie.get('Poster'),
         'plot': plot,
-        'rating': str(movie.get("rating")),
-        'url':f'https://www.imdb.com/title/tt{movieid}'
+        'rating': str(movie.get("imdbRating", "N/A")),
+        'url': f"https://www.imdb.com/title/{movieid}"
     }
 # https://github.com/odysseusmax/animated-lamp/blob/2ef4730eb2b5f0596ed6d03e7b05243d93e3415b/bot/utils/broadcast.py#L37
 
@@ -187,7 +260,8 @@ async def broadcast_messages(user_id, message):
         await message.copy(chat_id=user_id)
         return True, "Success"
     except FloodWait as e:
-        await asyncio.sleep(e.x)
+        wait_for = getattr(e, "value", None) or getattr(e, "x", 0)
+        await asyncio.sleep(int(wait_for) + 1)
         return await broadcast_messages(user_id, message)
     except InputUserDeactivated:
         await db.delete_user(int(user_id))
@@ -199,7 +273,7 @@ async def broadcast_messages(user_id, message):
     except PeerIdInvalid:
         await db.delete_user(int(user_id))
         logging.info(f"{user_id} - PeerIdInvalid")
-        return False, "Error"
+        return False, "Deleted"
     except Exception as e:
         return False, "Error"
 
@@ -210,7 +284,7 @@ async def search_gagala(text):
         }
     text = text.replace(" ", '+')
     url = f'https://www.google.com/search?q={text}'
-    response = requests.get(url, headers=usr_agent)
+    response = await asyncio.to_thread(requests.get, url, headers=usr_agent, timeout=HTTP_TIMEOUT)
     response.raise_for_status()
     soup = BeautifulSoup(response.text, 'html.parser')
     titles = soup.find_all( 'h3' )
@@ -344,7 +418,7 @@ def split_quotes(text: str) -> List:
         key = text[0] + text[0]
     return list(filter(None, [key, rest]))
 
-def parser(text, keyword):
+def parser(text, keyword, *, alert_prefix="alertmessage"):
     if "buttonalert" in text:
         text = (text.replace("\n", "\\n").replace("\t", "\\t"))
     buttons = []
@@ -369,12 +443,12 @@ def parser(text, keyword):
                 if bool(match.group(5)) and buttons:
                     buttons[-1].append(InlineKeyboardButton(
                         text=match.group(2),
-                        callback_data=f"alertmessage:{i}:{keyword}"
+                        callback_data=f"{alert_prefix}:{i}:{keyword}"
                     ))
                 else:
                     buttons.append([InlineKeyboardButton(
                         text=match.group(2),
-                        callback_data=f"alertmessage:{i}:{keyword}"
+                        callback_data=f"{alert_prefix}:{i}:{keyword}"
                     )])
                 i += 1
                 alerts.append(match.group(4))

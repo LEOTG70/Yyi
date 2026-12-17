@@ -1,14 +1,14 @@
 import logging
-from pyrogram import Client, emoji, filters
+from pyrogram import Client, emoji, enums, filters
 from pyrogram.errors.exceptions.bad_request_400 import QueryIdInvalid
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, InlineQueryResultCachedDocument, InlineQuery
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, InlineQueryResultCachedDocument, InlineQuery, InlineQueryResultArticle, InputTextMessageContent
 from database.ia_filterdb import get_search_results
 from utils import is_subscribed, get_size, temp
-from info import CACHE_TIME, AUTH_USERS, CUSTOM_FILE_CAPTION
+from info import CACHE_TIME, AUTH_USERS, CUSTOM_FILE_CAPTION, PROTECT_CONTENT, RANDOM_FSUB
 from utils import create_invite_links
 
 logger = logging.getLogger(__name__)
-cache_time = 0 if AUTH_USERS else CACHE_TIME
+cache_time = 0 if AUTH_USERS or RANDOM_FSUB else CACHE_TIME
 
 async def inline_users(query: InlineQuery):
     if AUTH_USERS:
@@ -31,7 +31,7 @@ async def answer(bot, query):
                            switch_pm_parameter="hehe")
         return
 
-    if not await is_subscribed(query.from_user.id, bot):
+    if not RANDOM_FSUB and not await is_subscribed(query.from_user.id, bot):
         invite_links = await create_invite_links(bot)
         first_link = next(iter(invite_links.values()), None)
         
@@ -62,14 +62,28 @@ async def answer(bot, query):
 
     offset = int(query.offset or 0)
     reply_markup = get_reply_markup(query=string)
-    files, next_offset, total = await get_search_results(string,
-                                                  file_type=file_type,
-                                                  max_results=10,
-                                                  offset=offset)
+    files, next_offset, total, search_time = await get_search_results(
+        string,
+        file_type=file_type,
+        max_results=10,
+        offset=offset,
+        fast=True,
+        return_time=True,
+    )
 
     for file in files:
         title=file.file_name
         size=get_size(file.file_size)
+        if RANDOM_FSUB:
+            prefix = 'filep' if PROTECT_CONTENT else 'file'
+            link = f'https://t.me/{temp.U_NAME}?start={prefix}_{file.file_id}'
+            results.append(InlineQueryResultArticle(
+                title=title,
+                description=f'Size: {size} | Type: {file.file_type}',
+                input_message_content=InputTextMessageContent(title, parse_mode=enums.ParseMode.DISABLED),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('Open file in bot', url=link)]]),
+            ))
+            continue
         f_caption=file.caption
         if CUSTOM_FILE_CAPTION:
             try:
@@ -91,6 +105,7 @@ async def answer(bot, query):
         switch_pm_text = f"{emoji.FILE_FOLDER} Results "
         if string:
             switch_pm_text += f" for {string}"
+        switch_pm_text += f" • {search_time:.2f}s"
         try:
             await query.answer(results=results,
                            is_personal = True,
